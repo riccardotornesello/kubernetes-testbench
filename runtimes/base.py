@@ -1,7 +1,7 @@
 """Base class of the runtimes and the generic node options."""
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict
@@ -35,28 +35,26 @@ def node_tier(index: int) -> str:
     return f"worker-{index}"
 
 
-# Path of the proxy CA inside the nodes. Go programs (containerd, cri-o,
-# docker) load every file of /etc/ssl/certs as a trusted CA.
-NODE_PROXY_CA_PATH = "/etc/ssl/certs/node-proxy-ca.pem"
+# Per-registry configuration of containerd (mirrors) inside the nodes
+CONTAINERD_CERTS_DIR = "/etc/containerd/certs.d"
 
 
-@dataclass
-class NodeProxy:
+@dataclass(frozen=True)
+class RegistryMirror:
     """
-    HTTP(S) proxy the container runtime of the nodes pulls images through
-    (e.g. a caching registry proxy), trusting its CA.
+    Registry the container runtime of the nodes pulls the images of another
+    registry from. If the mirror fails, the original registry is used.
     """
 
-    # URL of the proxy, on the infrastructure network (routed to every
-    # cluster network by the host)
+    # Registry in the image names, e.g. `docker.io`, `localhost:5000`
+    registry: str
+    # Address (host:port) of the mirror, serving plain HTTP, on the
+    # infrastructure network (routed to every cluster network by the host)
     address: str
-    # Host path of the proxy CA certificate (PEM)
-    ca_file: str
-    # Path, relative to the proxy URL, from which the nodes download the CA
-    ca_url_path: str = "/ca.crt"
-    # Destinations reached without the proxy. The runtime adds the cluster
-    # pod and service CIDRs.
-    no_proxy: list[str] = field(default_factory=list)
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.address}"
 
 
 class BaseRuntime(ABC, Generic[SpecT]):
@@ -73,7 +71,7 @@ class BaseRuntime(ABC, Generic[SpecT]):
     utils.kubeconfig.get_kubeconfig_location(name) by init_cluster.
 
     Runtimes contain no tool-specific logic: tools customize the cluster
-    through generic options set before init_cluster (e.g. set_node_proxy).
+    through generic options set before init_cluster (e.g. set_registry_mirrors).
     """
 
     def __init__(
@@ -87,7 +85,7 @@ class BaseRuntime(ABC, Generic[SpecT]):
         self.settings = settings
         self.spec = spec
         self.cni = cni
-        self.node_proxy: NodeProxy | None = None
+        self.registry_mirrors: list[RegistryMirror] = []
 
     @property
     def network_type(self) -> Literal["docker", "libvirt"]:
@@ -115,48 +113,30 @@ class BaseRuntime(ABC, Generic[SpecT]):
         """
         return True
 
-    def set_node_proxy(self, proxy: NodeProxy) -> None:
+    def set_registry_mirrors(self, mirrors: list[RegistryMirror]) -> None:
         """
-        Makes the container runtime of the nodes pull images through `proxy`.
+        Makes the container runtime of the nodes pull images through `mirrors`.
         Must be called before init_cluster (e.g. from the tool
         `pre_cluster_init` hook), which applies it.
         """
-        self.node_proxy = proxy
+        self.registry_mirrors = list(mirrors)
 
-    def node_no_proxy(self) -> str:
-        """NO_PROXY value for the nodes, including the cluster CIDRs."""
-        assert self.node_proxy is not None
-        return ",".join(
-            [
-                *self.node_proxy.no_proxy,
-                self.settings.cluster_cidr,
-                self.settings.service_cidr,
+    def containerd_mirrors_script(self) -> str:
+        """
+        Shell script (run as root on a node) configuring the registry mirrors
+        in containerd, which reads these files at every pull (no restart).
+        Requires `config_path` set to CONTAINERD_CERTS_DIR.
+        """
+        lines = ["set -e"]
+        for mirror in self.registry_mirrors:
+            directory = f"{CONTAINERD_CERTS_DIR}/{mirror.registry}"
+            lines += [
+                f"mkdir -p {directory}",
+                f"cat > {directory}/hosts.toml <<'END'",
+                f'[host."{mirror.url}"]',
+                '  capabilities = ["pull", "resolve"]',
+                "END",
             ]
-        )
-
-    def node_proxy_setup_script(self, service: str) -> str:
-        """
-        Shell script (run as root on a systemd node) that makes the given
-        container runtime service use the node proxy: it downloads and trusts
-        the proxy CA, sets the proxy environment of the service and restarts it.
-        """
-        assert self.node_proxy is not None
-        address = self.node_proxy.address
-        dropin_dir = f"/etc/systemd/system/{service}.service.d"
-        lines = [
-            "set -e",
-            f"curl -fsSL {address}{self.node_proxy.ca_url_path}"
-            f" -o {NODE_PROXY_CA_PATH}",
-            f"mkdir -p {dropin_dir}",
-            f"cat > {dropin_dir}/http-proxy.conf <<'END'",
-            "[Service]",
-            f'Environment="HTTP_PROXY={address}"',
-            f'Environment="HTTPS_PROXY={address}"',
-            f'Environment="NO_PROXY={self.node_no_proxy()}"',
-            "END",
-            "systemctl daemon-reload",
-            f"systemctl restart {service}",
-        ]
         return "\n".join(lines) + "\n"
 
     def check_dependencies(self) -> None:

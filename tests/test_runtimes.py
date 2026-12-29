@@ -1,5 +1,8 @@
 import os
+import shlex
+import subprocess
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -8,18 +11,17 @@ import yaml
 import core.paths
 from cnis.calico import CalicoCNI, CalicoCNISpec
 from cnis.flannel import FlannelCNI, FlannelCNISpec
-from runtimes.base import NODE_PROXY_CA_PATH, NodeProxy
+from runtimes.base import RegistryMirror
 from runtimes.k3d import K3dRuntime, K3dRuntimeSpec
 from runtimes.kind import KindCluster, KindClusterSpec
 from runtimes.minikube import MinikubeCluster, MinikubeClusterSpec
 from tests.helpers import make_settings
 from utils.commands import CommandError
 
-PROXY = NodeProxy(
-    address="http://proxy:3128",
-    ca_file="/out/ca.crt",
-    no_proxy=["localhost"],
-)
+MIRRORS = [
+    RegistryMirror("localhost:5000", "10.250.0.2:5000"),
+    RegistryMirror("docker.io", "10.250.0.3:5000"),
+]
 
 
 def make_runtime(cls, spec, nodes: int = 3, bpf: bool = False, **settings):
@@ -32,7 +34,7 @@ def make_runtime(cls, spec, nodes: int = 3, bpf: bool = False, **settings):
     return cls(name="test", settings=settings, spec=spec, cni=cni)
 
 
-class NodeProxyTest(unittest.TestCase):
+class BaseRuntimeTest(unittest.TestCase):
     def test_network_type(self):
         self.assertEqual(
             make_runtime(KindCluster, KindClusterSpec()).network_type, "docker"
@@ -67,23 +69,20 @@ class NodeProxyTest(unittest.TestCase):
             ).kernel_wireguard
         )
 
-    def test_no_proxy_includes_cluster_cidrs(self):
+    def test_containerd_mirrors_script(self):
         runtime = make_runtime(KindCluster, KindClusterSpec())
-        runtime.set_node_proxy(PROXY)
-        self.assertEqual(
-            runtime.node_no_proxy(), "localhost,10.244.0.0/16,10.96.0.0/16"
-        )
-
-    def test_setup_script(self):
-        runtime = make_runtime(KindCluster, KindClusterSpec())
-        runtime.set_node_proxy(PROXY)
-        script = runtime.node_proxy_setup_script("containerd")
-        self.assertIn(
-            f"curl -fsSL http://proxy:3128/ca.crt -o {NODE_PROXY_CA_PATH}", script
-        )
-        self.assertIn("/etc/systemd/system/containerd.service.d", script)
-        self.assertIn('Environment="HTTPS_PROXY=http://proxy:3128"', script)
-        self.assertTrue(script.rstrip().endswith("systemctl restart containerd"))
+        runtime.set_registry_mirrors(MIRRORS)
+        with tempfile.TemporaryDirectory() as root:
+            # Run for real, in another directory
+            with mock.patch("runtimes.base.CONTAINERD_CERTS_DIR", root):
+                script = runtime.containerd_mirrors_script()
+            subprocess.run(["sh", "-c", script], check=True)
+            for mirror in MIRRORS:
+                with open(os.path.join(root, mirror.registry, "hosts.toml"), "rb") as f:
+                    self.assertEqual(
+                        tomllib.load(f),
+                        {"host": {mirror.url: {"capabilities": ["pull", "resolve"]}}},
+                    )
 
 
 class KindTest(unittest.TestCase):
@@ -135,6 +134,23 @@ class KindTest(unittest.TestCase):
         config = make_runtime(KindCluster, KindClusterSpec(), bpf=True)._gen_config()
         self.assertEqual(config["networking"]["kubeProxyMode"], "none")
 
+    def test_registry_mirrors(self):
+        runtime = make_runtime(KindCluster, KindClusterSpec())
+        self.assertNotIn("containerdConfigPatches", runtime._gen_config())
+        runtime.set_registry_mirrors(MIRRORS)
+        (patch,) = runtime._gen_config()["containerdConfigPatches"]
+        self.assertIn('config_path = "/etc/containerd/certs.d"', patch)
+        with (
+            mock.patch("runtimes.kind.run_command") as run,
+            mock.patch.object(KindCluster, "_get_nodes", return_value=["a", "b"]),
+        ):
+            runtime.init_cluster()
+        script = runtime.containerd_mirrors_script()
+        self.assertEqual(
+            [c.args[0] for c in run.call_args_list[1:]],
+            [["docker", "exec", node, "sh", "-c", script] for node in ("a", "b")],
+        )
+
     def test_init_cluster_passes_config_on_stdin(self):
         runtime = make_runtime(KindCluster, KindClusterSpec())
         with mock.patch("runtimes.kind.run_command") as run:
@@ -172,26 +188,23 @@ class K3dTest(unittest.TestCase):
                 ("tier=worker-2", ["agent:1"]),
             ],
         )
-        self.assertEqual((config["env"], config["volumes"]), ([], []))
+        self.assertNotIn("registries", config)
 
     def test_disable_kube_proxy(self):
         runtime = make_runtime(K3dRuntime, K3dRuntimeSpec(), bpf=True)
         self.assertIn("--disable-kube-proxy", runtime._gen_k3s_server_args())
 
-    def test_node_proxy_set_at_creation(self):
+    def test_registry_mirrors_set_at_creation(self):
         runtime = make_runtime(K3dRuntime, K3dRuntimeSpec())
-        runtime.set_node_proxy(PROXY)
-        config = runtime._gen_config()
+        runtime.set_registry_mirrors(MIRRORS)
         self.assertEqual(
-            [e["envVar"] for e in config["env"]],
-            [
-                "HTTP_PROXY=http://proxy:3128",
-                "HTTPS_PROXY=http://proxy:3128",
-                "NO_PROXY=localhost,10.244.0.0/16,10.96.0.0/16",
-            ],
-        )
-        self.assertEqual(
-            config["volumes"][0]["volume"], f"/out/ca.crt:{NODE_PROXY_CA_PATH}"
+            yaml.safe_load(runtime._gen_config()["registries"]["config"]),
+            {
+                "mirrors": {
+                    "localhost:5000": {"endpoint": ["http://10.250.0.2:5000"]},
+                    "docker.io": {"endpoint": ["http://10.250.0.3:5000"]},
+                }
+            },
         )
 
     def test_load_balancer(self):
@@ -282,6 +295,43 @@ class MinikubeTest(unittest.TestCase):
         self.assertEqual(self.flag(commands[0], "--network"), ["testbench-test"])
         # No route: the default route of the container nodes is the host
         self.assertEqual(len(commands), 1)
+
+    def mirror_commands(self, container_runtime: str) -> list[list[str]]:
+        runtime = make_runtime(
+            MinikubeCluster,
+            MinikubeClusterSpec(driver="docker", container_runtime=container_runtime),
+        )
+        runtime.set_registry_mirrors(MIRRORS)
+        return self.run_init(runtime)
+
+    def test_registry_mirrors_containerd(self):
+        commands = self.mirror_commands("containerd")
+        self.assertEqual([c[5] for c in commands[1:]], ["test", "test-m02"])
+        self.assertIn("/etc/containerd/certs.d/docker.io/hosts.toml", commands[1][-1])
+
+    def test_registry_mirrors_crio(self):
+        commands = self.mirror_commands("cri-o")
+        self.assertEqual(len(commands), 3)
+        script = shlex.split(commands[1][-1])[-1]
+        self.assertTrue(script.endswith("systemctl restart crio\n"))
+        conf = tomllib.loads(script.split("<<'END'\n")[1].split("END\n")[0])
+        self.assertEqual(
+            conf["registry"][1],
+            {
+                "prefix": "docker.io",
+                "location": "docker.io",
+                "mirror": [{"location": "10.250.0.3:5000", "insecure": True}],
+            },
+        )
+
+    def test_registry_mirrors_docker(self):
+        with self.assertLogs("runtimes.minikube", "WARNING"):
+            commands = self.mirror_commands("docker")
+        # Only Docker Hub, at creation
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(
+            self.flag(commands[0], "--registry-mirror"), ["http://10.250.0.3:5000"]
+        )
 
     def test_skip_kube_proxy(self):
         args = self.start_args(

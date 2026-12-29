@@ -8,6 +8,7 @@ from runtimes.base import (
     BaseRuntime,
     BaseRuntimeSpec,
     CNI_PLUGINS_VERSION,
+    CONTAINERD_CERTS_DIR,
     NODE_TIER_LABEL,
     node_tier,
 )
@@ -57,8 +58,8 @@ class KindCluster(BaseRuntime[KindClusterSpec]):
             },
         )
 
-        if self.node_proxy is not None:
-            self._configure_node_proxy()
+        if self.registry_mirrors:
+            self._configure_registry_mirrors()
 
     def exists(self) -> bool:
         result = run_command(["kind", "get", "clusters"], capture=True)
@@ -99,15 +100,15 @@ class KindCluster(BaseRuntime[KindClusterSpec]):
         # kindest/node ships only host-local, loopback, portmap and ptp
         install_cni_plugins(self._get_nodes(), plugins, CNI_PLUGINS_VERSION)
 
-    def _configure_node_proxy(self) -> None:
-        """Makes containerd of every node pull through the node proxy."""
-        script = self.node_proxy_setup_script(service="containerd")
+    def _configure_registry_mirrors(self) -> None:
+        """Makes containerd of every node pull through the registry mirrors."""
+        script = self.containerd_mirrors_script()
         for node in self._get_nodes():
             run_command(["docker", "exec", node, "sh", "-c", script])
 
     def _gen_config(self) -> dict:
         """kind cluster configuration."""
-        return {
+        conf = {
             "apiVersion": "kind.x-k8s.io/v1alpha4",
             "kind": "Cluster",
             "networking": {
@@ -126,6 +127,14 @@ class KindCluster(BaseRuntime[KindClusterSpec]):
                 for i in range(self.settings.nodes)
             ],
         }
+        if self.registry_mirrors:
+            # Already set in the images of kind >= 0.27, which ignore this
+            # patch (their containerd 2 names the plugin differently)
+            conf["containerdConfigPatches"] = [
+                '[plugins."io.containerd.grpc.v1.cri".registry]\n'
+                f'  config_path = "{CONTAINERD_CERTS_DIR}"\n'
+            ]
+        return conf
 
 
 module = KindCluster

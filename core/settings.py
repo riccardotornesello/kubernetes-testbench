@@ -4,7 +4,7 @@
 # for the shared infrastructure, then one /24 per cluster
 DEFAULT_NETWORK_POOL = "10.250.0.0/16"
 
-# Docker network of the shared infrastructure (e.g. the registry proxy). The
+# Docker network of the shared infrastructure (e.g. the registries). The
 # underscore cannot appear in a cluster name: no clash with a cluster network.
 INFRA_NETWORK_NAME = "testbench_infra"
 

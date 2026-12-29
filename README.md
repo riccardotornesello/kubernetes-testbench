@@ -28,13 +28,13 @@ uv run python main.py down <config.yaml> [--out-dir out] [--log-level INFO] [--l
 | Command | Description                                                                                                                                                                                                                                                                                         |
 | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `up`    | Creates the clusters, their CNI, tools and workloads. If some clusters of the configuration already exist, asks for confirmation before deleting and recreating them (without a terminal it stops with an error: use `--force`). `main.py <config.yaml>` is the same as `main.py up <config.yaml>`. |
-| `down`  | Deletes the clusters of the configuration and their kubeconfigs, the shared infrastructure (registry proxy container), the testbench networks and the firewall rules. The registry proxy cache stays in `<out-dir>`.                                                                                |
+| `down`  | Deletes the clusters of the configuration and their kubeconfigs, the shared infrastructure (registry containers), the testbench networks and the firewall rules. The registry caches and the pushed images stay in `<out-dir>`.                                                                                |
 
 | Argument       | Description                                                                                                                                                                             |
 | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `config.yaml`  | Configuration file (see [examples](#examples)).                                                                                                                                         |
 | `--force`      | `up` only: deletes the existing clusters without asking.                                                                                                                                |
-| `--out-dir`    | Directory of the generated files: kubeconfigs, caches, registry proxy data. Default `out`.                                                                                              |
+| `--out-dir`    | Directory of the generated files: kubeconfigs, caches, registry data. Default `out`.                                                                                                    |
 | `--log-level`  | `DEBUG`, `INFO` (default), `WARNING`, `ERROR`. `DEBUG` also shows the external commands (kind, liqoctl, ...) and their output; otherwise the output is shown only when a command fails. |
 | `--log-format` | `console` (default) or `json` (one object per line).                                                                                                                                    |
 
@@ -106,7 +106,7 @@ validated before any cluster is touched. Full reference:
 
 | Tool             | Description                                                                                                                                                                                                                                                                                              | Requirements |
 | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
-| `registry_proxy` | Caching proxy for container images, shared by the clusters: faster recreations. Recommended to avoid the Docker Hub pull rate limit, but **not secure**: the nodes trust its CA (it intercepts their TLS traffic). It runs on the infrastructure network, reachable only from the host and the clusters. | -            |
+| `registry_proxy` | Image caches ([official registry image](https://hub.docker.com/_/registry)) shared by the clusters: faster recreations, avoids the Docker Hub pull rate limit. Also runs a local registry (`localhost:5000`) to [push your own images](docs/configuration.md#registry_proxy). No authentication: reachable from the host and the clusters only. | -            |
 | `liqo`           | Installs [Liqo](https://liqo.io) on the selected clusters, peers them and offloads namespaces.                                                                                                                                                                                                           | `liqoctl`    |
 
 ## Networks
@@ -116,7 +116,7 @@ a single address pool (`network.cidr`, default `10.250.0.0/16`):
 
 | Network               | Subnet                            | Type    | Used by                                        |
 | --------------------- | --------------------------------- | ------- | ---------------------------------------------- |
-| `testbench_infra`     | 1st /24 (`10.250.0.0/24`)         | docker  | registry proxy (created only if used)          |
+| `testbench_infra`     | 1st /24 (`10.250.0.0/24`)         | docker  | registries (created only if used)              |
 | `testbench-<cluster>` | next /24s, in configuration order | docker  | kind, k3d and minikube (`docker` driver) nodes |
 | `testbench-<cluster>` | same                              | libvirt | minikube (`kvm2` driver) VMs                   |
 
@@ -143,7 +143,7 @@ network:
 The routing is implemented with iptables rules in chains owned by the
 testbench, rebuilt at every run (`sudo` asks the password once, at the
 start). They are needed, and applied, when there is more than one network
-(two clusters, or a cluster and the registry proxy) or a libvirt network:
+(two clusters, or a cluster and the registries) or a libvirt network:
 
 | Chain                       | Jumped from                              | Content                                                                                                                                                 |
 | --------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -225,7 +225,7 @@ Developed on Linux (Ubuntu) with Docker 29 and the iptables backend.
 | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | [examples/minimal.yaml](examples/minimal.yaml)             | One kind cluster, all defaults.                                                                                   |
 | [examples/workloads.yaml](examples/workloads.yaml)         | One k3d cluster with Calico, a deployment, a service, a pod and a [YAML manifest](examples/manifests/hello.yaml). |
-| [examples/liqo_k3d.yaml](examples/liqo_k3d.yaml)           | Two k3d clusters peered with Liqo, a pod offloaded to the provider, registry proxy.                               |
+| [examples/liqo_k3d.yaml](examples/liqo_k3d.yaml)           | Two k3d clusters peered with Liqo, a pod offloaded to the provider, registry caches.                              |
 | [examples/liqo_minikube.yaml](examples/liqo_minikube.yaml) | Two minikube VMs with Cilium, peered with Liqo.                                                                   |
 
 ## Documentation

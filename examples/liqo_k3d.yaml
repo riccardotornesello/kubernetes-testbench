@@ -1,6 +1,6 @@
 # Two k3d clusters peered with Liqo: `rome` (consumer) offloads the `shared`
-# namespace to `milan` (provider). Images are pulled through a caching
-# registry proxy.
+# namespace to `milan` (provider). Images are pulled through
+# shared registry caches.
 default:
   runtime: k3d
   nodes: 2

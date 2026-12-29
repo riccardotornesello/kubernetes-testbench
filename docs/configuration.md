@@ -69,7 +69,7 @@ runtime), routed by the host without NAT. See the
 
 | Field | Default | Description |
 |---|---|---|
-| `cidr` | `10.250.0.0/16` | Address pool of the networks: the first /24 is the infrastructure network (registry proxy), then one /24 per cluster, in configuration order. Must contain a /24 for each of them and must not overlap any `cluster_cidr` or `service_cidr`. |
+| `cidr` | `10.250.0.0/16` | Address pool of the networks: the first /24 is the infrastructure network (registries), then one /24 per cluster, in configuration order. Must contain a /24 for each of them and must not overlap any `cluster_cidr` or `service_cidr`. |
 | `links` | every pair | Pairs of clusters whose nodes reach each other (both directions). `[]` isolates every cluster. Every cluster always reaches the infrastructure network. |
 
 ```yaml
@@ -226,32 +226,68 @@ manifests:
 
 ### `registry_proxy`
 
-Caching registry proxy
-([rpardini/docker-registry-proxy](https://github.com/rpardini/docker-registry-proxy))
-shared by every cluster: the nodes of the selected clusters pull their images
-through it. It runs on the infrastructure network (`testbench_infra`),
-routed to every cluster network, and is never published on the host. Cache
-and CA persist across runs in `<out-dir>/registry-proxy`.
+Image registries shared by every cluster, all running the official
+[`registry`](https://hub.docker.com/_/registry) image
+([distribution](https://distribution.github.io/distribution/)):
+
+- a pull-through **cache** for each upstream registry (an instance supports a
+  single upstream, and refuses the pushes);
+- a **local registry**, to which you can push your images.
+
+The nodes of the selected clusters use them as registry mirrors; if a cache
+fails, they pull from the original registry. The containers run on the
+infrastructure network (`testbench_infra`), routed to every cluster network.
+Only the local registry is published on the host, on `127.0.0.1`. The data
+persist across runs in `<out-dir>/registry-proxy`.
 
 | Parameter | Default | Description |
 |---|---|---|
-| `clusters` | all | Clusters whose nodes use the proxy. |
-| `image` | `rpardini/docker-registry-proxy:0.6.5` | Proxy image. |
-| `registries` | `registry.k8s.io`, `quay.io`, `ghcr.io`, `gcr.io` | Registries cached besides Docker Hub. |
-| `manifest_cache` | `true` | Cache the image manifests too (tags are not re-resolved upstream). |
-| `auth` | `[]` | Upstream credentials: `registry`, `username`, `password_env` (name of the environment variable holding the password). |
-| `extra_no_proxy` | `[]` | Hosts, domain suffixes (`.example.com`) or CIDRs the nodes reach directly. |
-| `timeout` | `120` | Seconds to wait for the proxy. |
+| `clusters` | all | Clusters whose nodes use the registries. |
+| `image` | `registry:3` | Image of the registries. |
+| `registries` | `registry.k8s.io`, `quay.io`, `ghcr.io`, `gcr.io` | Registries cached besides Docker Hub. The nodes pull directly from any other. |
+| `local_port` | `5000` | Host port of the local registry. |
+| `auth` | `[]` | Upstream credentials: `registry` (a cached one, e.g. `docker.io`), `username`, `password_env` (name of the environment variable holding the password). |
+| `timeout` | `120` | Seconds to wait for each registry. |
 
 ```yaml
 tools:
   - type: registry_proxy
     spec:
       auth:
-        - registry: auth.docker.io
+        - registry: docker.io
           username: myuser
           password_env: DOCKERHUB_TOKEN
 ```
+
+**Pushing images.** The same name, `localhost:<local_port>/<image>`, is used
+to push from the host and in the pods:
+
+```bash
+docker tag my-app:dev localhost:5000/my-app:dev
+docker push localhost:5000/my-app:dev
+```
+
+```yaml
+containers: [{name: app, image: localhost:5000/my-app:dev}]
+```
+
+The local registry runs from the first `up` to `down`, so images can also be
+pushed while the clusters are running (the pods wait for them, retrying the
+pull). After pushing again the same tag, set `imagePullPolicy: Always` or use
+another tag: the nodes keep the image they already pulled. If an image was
+not pushed, the pull error may be a misleading `connection refused` on
+`localhost`: the nodes try the original name after the mirror.
+
+**Notes**
+
+- Tags are checked upstream at every pull; the cached one is used if the
+  upstream is unreachable. The cached images expire after 7 days.
+- A cache does not start if its upstream is unreachable: `up` stops with an
+  error (remove the registry from `registries` to go on without it).
+- With `auth`, anyone reaching the caches (the host and the clusters) can
+  pull the private images of the account.
+- minikube with `container_runtime: docker` only supports mirrors of Docker
+  Hub: the other caches and the local registry are not available there.
 
 ### `liqo`
 

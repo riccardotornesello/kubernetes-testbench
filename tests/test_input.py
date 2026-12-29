@@ -76,20 +76,18 @@ class ClusterValidationTest(ValidationTestCase):
                 )
                 self.assert_error(errors, "clusters.0.cni.calico.spec.version")
 
-    def test_invalid_proxy_hosts(self):
-        for field in ("registries", "extra_no_proxy"):
-            with self.subTest(field=field):
-                errors = self.validation_errors(
-                    {
-                        "clusters": [cluster()],
-                        "tools": [
-                            {"type": "registry_proxy", "spec": {field: ["a b\nEND"]}}
-                        ],
-                    }
-                )
-                self.assert_error(
-                    errors, f"tools.0.registry_proxy.spec.{field}", "invalid host"
-                )
+    def test_invalid_registry_hosts(self):
+        errors = self.validation_errors(
+            {
+                "clusters": [cluster()],
+                "tools": [
+                    {"type": "registry_proxy", "spec": {"registries": ["a b\nEND"]}}
+                ],
+            }
+        )
+        self.assert_error(
+            errors, "tools.0.registry_proxy.spec.registries", "invalid registry host"
+        )
 
     def test_duplicate_cluster_names(self):
         errors = self.validation_errors({"clusters": [cluster("a"), cluster("a")]})

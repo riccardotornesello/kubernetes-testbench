@@ -29,12 +29,8 @@ log = get_logger(__name__)
 # API server port inside the minikube nodes
 API_SERVER_PORT = 8443
 
-# systemd service pulling the images, for each container runtime
-CONTAINER_RUNTIME_SERVICES = {
-    "containerd": "containerd",
-    "cri-o": "crio",
-    "docker": "docker",
-}
+# Registry mirrors of cri-o inside the nodes
+CRIO_MIRRORS_PATH = "/etc/containers/registries.conf.d/testbench-mirrors.conf"
 
 # Applied by minikube as a "custom CNI" (see _write_cni_placeholder): a
 # harmless object, since an empty manifest makes kubectl apply fail
@@ -137,6 +133,9 @@ class MinikubeCluster(BaseRuntime[MinikubeClusterSpec]):
             if value is not None:
                 args.extend([flag, str(value)])
 
+        if spec.container_runtime == "docker":
+            args.extend(self._docker_mirror_args())
+
         os.makedirs(os.path.dirname(self._kubeconfig), exist_ok=True)
         self._run(args)
 
@@ -152,8 +151,8 @@ class MinikubeCluster(BaseRuntime[MinikubeClusterSpec]):
         if self.spec.driver == "kvm2":
             self._route_pool()
 
-        if self.node_proxy is not None:
-            self._configure_node_proxy()
+        if self.registry_mirrors and spec.container_runtime != "docker":
+            self._configure_registry_mirrors()
 
     def _write_cni_placeholder(self) -> str:
         """
@@ -223,10 +222,48 @@ class MinikubeCluster(BaseRuntime[MinikubeClusterSpec]):
         if self.spec.driver == "docker":
             install_cni_plugins(self._get_nodes(), plugins, CNI_PLUGINS_VERSION)
 
-    def _configure_node_proxy(self) -> None:
-        """Makes the container runtime of every node pull through the node proxy."""
-        script = self.node_proxy_setup_script(
-            service=CONTAINER_RUNTIME_SERVICES[self.spec.container_runtime]
+    def _docker_mirror_args(self) -> list[str]:
+        """
+        `minikube start` arguments of the registry mirrors for the docker
+        container runtime, which only supports mirrors of Docker Hub.
+        """
+        args = []
+        for mirror in self.registry_mirrors:
+            if mirror.registry == "docker.io":
+                args += ["--registry-mirror", mirror.url]
+        ignored = [
+            m.registry for m in self.registry_mirrors if m.registry != "docker.io"
+        ]
+        if ignored:
+            log.warning(
+                "The docker container runtime only supports mirrors of Docker Hub: "
+                "registries not mirrored (use containerd or cri-o)",
+                cluster=self.name,
+                registries=",".join(ignored),
+            )
+        return args
+
+    def _crio_mirrors_script(self) -> str:
+        """Shell script (run as root on a node) configuring the mirrors in cri-o."""
+        lines = ["set -e", f"cat > {CRIO_MIRRORS_PATH} <<'END'"]
+        for mirror in self.registry_mirrors:
+            lines += [
+                "[[registry]]",
+                f'prefix = "{mirror.registry}"',
+                f'location = "{mirror.registry}"',
+                "[[registry.mirror]]",
+                f'location = "{mirror.address}"',
+                "insecure = true",
+            ]
+        lines += ["END", "systemctl restart crio"]
+        return "\n".join(lines) + "\n"
+
+    def _configure_registry_mirrors(self) -> None:
+        """Makes containerd or cri-o of every node pull through the mirrors."""
+        script = (
+            self._crio_mirrors_script()
+            if self.spec.container_runtime == "cri-o"
+            else self.containerd_mirrors_script()
         )
         for node in self._get_nodes():
             self._run(["ssh", "-n", node, "--", f"sudo sh -c {shlex.quote(script)}"])

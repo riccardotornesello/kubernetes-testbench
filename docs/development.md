@@ -72,10 +72,10 @@ testbench before `init_cluster` with the type given by `network_type`.
 | `network_type` | `docker` (default) or `libvirt`: type of the network created for the nodes. |
 | `provides_load_balancer` | Whether `LoadBalancer` services get a reachable address. |
 | `kernel_wireguard` | Whether the node kernel supports WireGuard (default `True`; `False` for minikube `kvm2`): if not, Liqo is installed with the userspace WireGuard implementation. |
-| `set_node_proxy(NodeProxy)` | Generic option set by tools before `init_cluster`: the container runtime of the nodes pulls through an HTTP(S) proxy, trusting its CA. Helpers: `node_no_proxy()`, `node_proxy_setup_script(service)`. |
+| `set_registry_mirrors(list[RegistryMirror])` | Generic option set by tools before `init_cluster`: the container runtime of the nodes pulls the images of a registry from a plain HTTP mirror. Helper: `containerd_mirrors_script()`. |
 
 Runtimes contain no tool-specific logic: tools customize them only through
-generic options like `set_node_proxy`.
+generic options like `set_registry_mirrors`.
 
 ### CNIs
 
@@ -128,13 +128,13 @@ tool acting only on some clusters filters by itself (e.g. Liqo by its
 | Hook | Called | Arguments | Typical use |
 |---|---|---|---|
 | `check_dependencies()` | once | | Fail early on missing CLIs or env vars. |
-| `before_all_operations` | once, before any cluster | `all_settings`, `all_runtimes`, `all_cnis` (by cluster name) | Shared infrastructure (registry proxy container, on the infrastructure network if `uses_infra_network`). |
-| `pre_cluster_init` | per cluster | `settings`, `runtime`, `cni` | Runtime options (`runtime.set_node_proxy`). No kubeconfig yet. |
+| `before_all_operations` | once, before any cluster | `all_settings`, `all_runtimes`, `all_cnis` (by cluster name) | Shared infrastructure (registry containers, on the infrastructure network if `uses_infra_network`). |
+| `pre_cluster_init` | per cluster | `settings`, `runtime`, `cni` | Runtime options (`runtime.set_registry_mirrors`). No kubeconfig yet. |
 | `post_cluster_init` | per cluster | same | Cluster up, kubeconfig written, no CNI. |
 | `pre_cni_install` | per cluster | same | CNI customizations (`add_node_selector_requirement`, `add_patch`). |
 | `post_cni_install` | per cluster | same | Cluster ready (`liqoctl install`). |
 | `after_all_operations` | once, after every cluster | same as `before_all_operations` | Cross-cluster operations (peering, offloading). |
-| `teardown()` | once, `down` only, after the clusters are deleted | | Remove the shared infrastructure (registry proxy container). Must not fail if it does not exist. |
+| `teardown()` | once, `down` only, after the clusters are deleted | | Remove the shared infrastructure (registry containers). Must not fail if it does not exist. |
 
 Workloads from the configuration are created after `after_all_operations`.
 
@@ -152,11 +152,11 @@ flowchart TD
     D --> D2[Find the existing clusters, runtime.exists<br/>confirmation unless --force<br/>sudo -v if firewall rules are needed]
     D2 --> E[Delete existing clusters<br/>runtime.cleanup]
     E --> E2[Ensure the networks<br/>one per cluster, infrastructure if used]
-    E2 --> F[tool.before_all_operations<br/>once in total<br/>registry_proxy: start proxy container]
+    E2 --> F[tool.before_all_operations<br/>once in total<br/>registry_proxy: start registries]
     F --> F2[Apply the firewall rules<br/>routing between the networks]
 
     F2 --> L{{For each cluster}}
-    L --> H[tool.pre_cluster_init<br/>registry_proxy: runtime.set_node_proxy]
+    L --> H[tool.pre_cluster_init<br/>registry_proxy: runtime.set_registry_mirrors]
     H --> I[Create cluster<br/>runtime.init_cluster + kubeconfig]
     I --> J[tool.post_cluster_init]
     J --> J2[tool.pre_cni_install<br/>Liqo: CNI customizations]
@@ -197,15 +197,27 @@ kept) and the firewall chains (`firewall.remove_chains`).
 
 ### registry_proxy
 
-`before_all_operations` starts (or reuses, if its configuration did not
-change) the [docker-registry-proxy](https://github.com/rpardini/docker-registry-proxy)
-container on the infrastructure network (`uses_infra_network`), with cache
-and CA in `<out-dir>/registry-proxy`. Every node reaches it through the host
-routing; it is never published on the host.
-`pre_cluster_init` calls `runtime.set_node_proxy(...)` on the selected
-clusters; kind and minikube configure the proxy on every node after creation,
-k3d at creation.
-`teardown` removes the container (cache and CA stay in the output directory).
+`before_all_operations` starts (or reuses, if their configuration did not
+change) the containers, all with the official `registry` image, on the
+infrastructure network (`uses_infra_network`):
+
+| Container | Data in `<out-dir>/registry-proxy` | Notes |
+|---|---|---|
+| `testbench-registry-local` | `local` | Accepts pushes; published on `127.0.0.1:<local_port>`. |
+| `testbench-registry-cache-<registry>` | `caches/<registry>` | `REGISTRY_PROXY_REMOTEURL`: one upstream per instance, no pushes. |
+
+`pre_cluster_init` calls `runtime.set_registry_mirrors(...)` on the selected
+clusters. The nodes reach the registries through the host routing.
+
+| Nodes | Configuration |
+|---|---|
+| kind, minikube `containerd` | `/etc/containerd/certs.d/<registry>/hosts.toml`, after creation. |
+| k3d | `registries.yaml`, at creation. |
+| minikube `cri-o` | `/etc/containers/registries.conf.d`, after creation. |
+| minikube `docker` | `--registry-mirror`, at creation (Docker Hub only). |
+
+`teardown` removes the containers, found by label (the data stay in the output
+directory).
 
 ### liqo
 
@@ -352,7 +364,7 @@ uv run python -m unittest tests.test_input -v
 | `test_input.py` | Configuration validation: clusters, `default` (errors reported once), workloads, names, manifests (relative/absolute paths), tools, examples. |
 | `test_kubernetes_models.py` | Conversion and validation against the Kubernetes client models. |
 | `test_cnis.py` | CNI configuration generation, tool customizations (affinity, patches), CNI-specific validation. |
-| `test_runtimes.py` | kind/k3d configuration, minikube arguments and routes, network types, node proxy. |
+| `test_runtimes.py` | kind/k3d configuration, minikube arguments and routes, network types, registry mirrors. |
 | `test_networking.py` | Network plan, firewall rules and their application, host checks, libvirt network, node summary. |
 | `test_liqo.py` | Liqo spec validation, CNI customizations, `liqoctl` commands, retries. |
 | `test_main.py` | CLI arguments, confirmation before deleting the existing clusters. |
@@ -390,7 +402,7 @@ Every scenario runs on each selected runtime (`KindE2E`, `K3dE2E`,
 |---|---|
 | `test_flannel`, `test_calico`, `test_cilium` | 2-node cluster with the CNI: nodes Ready with their `tier` labels, every pod Ready. `test_cilium` needs the `cilium` CLI. |
 | `test_workloads` | Deployment, service, pod pinned to `worker-1`, manifest with a relative path; a Job reaches the service through the cluster DNS. |
-| `test_registry_proxy` | Proxy container running, pod image pulled through it (cache not empty). |
+| `test_registry_proxy` | Pod image pulled through the cache; pod running an image pushed to the local registry. |
 | `test_liqo` | Two peered clusters: virtual node on the consumer, offloaded pod running on it. Needs `liqoctl`. |
 | `test_minikube_containerd`, `test_minikube_crio`, `test_minikube_docker_runtime` | minikube only: 2-node cluster with the container runtime, healthy, every pod address in the cluster CIDR (none from the minikube default bridge CNI). |
 | `test_minikube_kvm2` | minikube only: as above on `kvm2` VMs with Cilium (the runtime of `examples/liqo_minikube.yaml`). Needs `virsh`, `cilium` and `/dev/kvm`; uses a libvirt network, so it applies firewall rules (`sudo`). |
@@ -403,6 +415,6 @@ the tests as root or with a valid `sudo` timestamp (`sudo -v` before).
 Clusters are named `tbe2e-<runtime>-<scenario>`, so they never clash with
 other clusters, and are deleted at the end of each test. On a failed run the
 logs (`stderr` in the failure message, command output in `stdout.log`) are
-kept in the reported directory. The registry proxy container has a fixed
-name (`testbench-registry-proxy`): `test_registry_proxy` replaces an
-existing one and removes it at the end; the next testbench run recreates it.
+kept in the reported directory. The registry containers have fixed
+names: `test_registry_proxy` is skipped if any already exists (run `down`
+first), and removes its own at the end.
