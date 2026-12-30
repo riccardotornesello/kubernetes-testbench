@@ -12,6 +12,7 @@ from runtimes.base import (
     BaseRuntime,
     BaseRuntimeSpec,
     CNI_PLUGINS_VERSION,
+    NODE_PROXY_CA_PATH,
     NODE_TIER_LABEL,
     node_tier,
 )
@@ -145,21 +146,37 @@ class K3dRuntime(BaseRuntime[K3dRuntimeSpec]):
                     ],
                 }
             },
+            "env": [],
+            "volumes": [],
         }
 
-        if self.registry_mirrors:
-            # Content of /etc/rancher/k3s/registries.yaml, from which k3s
-            # configures its embedded containerd: set at creation time
-            conf["registries"] = {
-                "config": yaml.dump(
+        if self.node_proxy is not None:
+            # k3s (and its embedded containerd) reads the proxy from its
+            # environment, and the CA is mounted: set at creation time.
+            address = self.node_proxy.address
+            conf["env"].extend(
+                [
                     {
-                        "mirrors": {
-                            mirror.registry: {"endpoint": [mirror.url]}
-                            for mirror in self.registry_mirrors
-                        }
-                    }
-                )
-            }
+                        "envVar": f"HTTP_PROXY={address}",
+                        "nodeFilters": ["all"],
+                    },
+                    {
+                        "envVar": f"HTTPS_PROXY={address}",
+                        "nodeFilters": ["all"],
+                    },
+                    {
+                        # Passed as-is to the container: no quotes
+                        "envVar": f"NO_PROXY={self.node_no_proxy()}",
+                        "nodeFilters": ["all"],
+                    },
+                ]
+            )
+            conf["volumes"].append(
+                {
+                    "volume": f"{self.node_proxy.ca_file}:{NODE_PROXY_CA_PATH}",
+                    "nodeFilters": ["all"],
+                }
+            )
 
         return conf
 

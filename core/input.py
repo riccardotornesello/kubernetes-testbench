@@ -342,7 +342,7 @@ class NetworkConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     # Address pool of the networks: the first /24 is reserved to the shared
-    # infrastructure (registries), then one /24 per cluster, in
+    # infrastructure (registry proxy), then one /24 per cluster, in
     # configuration order
     cidr: str = DEFAULT_NETWORK_POOL
     # Pairs of clusters whose nodes reach each other (both directions).

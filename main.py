@@ -168,7 +168,7 @@ def up(config_file: str, log_format: str = "console", force: bool = False) -> No
         )
 
     # Routing between the networks, before the nodes need it (e.g. to pull
-    # through the registry caches)
+    # through the registry proxy)
     if firewall:
         apply_firewall(plan, all_runtimes, infra)
 
@@ -272,7 +272,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--out-dir",
         default=DEFAULT_OUTPUT_DIR,
         help="directory of the generated files: kubeconfigs, caches, "
-        "registry data (default: %(default)s)",
+        "registry proxy data (default: %(default)s)",
     )
     common.add_argument(
         "--log-level",
@@ -306,8 +306,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     commands.add_parser(
         "down",
         parents=[common],
-        help="delete the clusters, the shared infrastructure (e.g. "
-        "registries), the networks and the firewall rules",
+        help="delete the clusters, the shared infrastructure (e.g. registry "
+        "proxy), the networks and the firewall rules",
     )
     return parser.parse_args(argv)
 

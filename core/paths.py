@@ -1,5 +1,5 @@
 """
-Output directory of the testbench: kubeconfigs, caches and the registry
+Output directory of the testbench: kubeconfigs, caches and the registry proxy
 data are written under it. Set once at startup (`--out-dir`, see main.py).
 """
 

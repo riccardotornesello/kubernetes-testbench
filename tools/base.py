@@ -89,7 +89,7 @@ class BaseTool(ABC, Generic[SpecT]):
     ) -> None:
         # Called ONCE in total, after the old clusters are deleted and before
         # any cluster is created. Use it to set up shared infrastructure
-        # (e.g. the registries). Same arguments as after_all_operations:
+        # (e.g. the registry proxy). Same arguments as after_all_operations:
         # the settings, runtime and CNI of every cluster, keyed by cluster name.
         pass
 
@@ -150,6 +150,6 @@ class BaseTool(ABC, Generic[SpecT]):
     def teardown(self) -> None:
         # Called ONCE in total by the `down` command, after the clusters are
         # deleted and before the networks are removed: remove the shared
-        # infrastructure created by the tool (e.g. the registry
+        # infrastructure created by the tool (e.g. the registry proxy
         # container). Must not fail if it does not exist.
         pass

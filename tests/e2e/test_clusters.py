@@ -7,7 +7,6 @@ runtime (see tests/e2e/base.py). Run with:
 
 import ipaddress
 import os
-import subprocess
 import unittest
 
 import docker
@@ -21,9 +20,7 @@ from tests.e2e.base import (
     require,
     selected_runtimes,
 )
-from tools.registry_proxy import CONFIG_LABEL as REGISTRY_LABEL
-from tools.registry_proxy import cache_container_name
-from utils.docker_utils import get_containers_by_label
+from tools.registry_proxy import CONTAINER_NAME as REGISTRY_PROXY_CONTAINER
 
 # Pod-to-service connectivity through the cluster DNS: proves that the CNI
 # and kube-proxy (or its replacement) work
@@ -49,15 +46,18 @@ CONNECTIVITY_JOB = {
 }
 
 
-def remove_registries() -> None:
+def remove_registry_proxy() -> None:
     if KEEP_CLUSTERS:
         return
-    for container in get_containers_by_label(REGISTRY_LABEL):
-        # The data are owned by root: deleted from inside, so that the test
-        # output directory can be removed
-        if container.status == "running":
-            container.exec_run(["sh", "-c", "rm -rf /var/lib/registry/*"])
-        container.remove(force=True)
+    try:
+        container = docker.from_env().containers.get(REGISTRY_PROXY_CONTAINER)
+    except docker.errors.NotFound:
+        return
+    # The CA and cache files are owned by the container user: deleted from
+    # inside, so that the test output directory can be removed
+    if container.status == "running":
+        container.exec_run(["sh", "-c", "rm -rf /ca/* /docker_mirror_cache/*"])
+    container.remove(force=True)
 
 
 # minikube VMs (examples/liqo_minikube.yaml)
@@ -251,60 +251,34 @@ class RuntimeE2E(E2ETestCase):
     # -- tools ----------------------------------------------------------------
 
     def test_registry_proxy(self):
-        # An existing installation (e.g. in use by other clusters) would be
-        # replaced, and its data deleted by the cleanup
-        if get_containers_by_label(REGISTRY_LABEL):
-            self.skipTest("registry containers already exist")
         cfg = self.single_cluster(
             "proxy",
             namespaces=[
                 {"name": "web", "pods": [{"name": "nginx", "spec": NGINX_POD_SPEC}]}
             ],
         )
-        port = 5055
-        cfg["tools"] = [{"type": "registry_proxy", "spec": {"local_port": port}}]
-        self.addCleanup(remove_registries)
-        # Created by the user, not by Docker (as root): their subdirectories,
-        # emptied by remove_registries, can then be removed
-        os.makedirs(os.path.join(self.out_dir, "registry-proxy", "caches"))
+        cfg["tools"] = ["registry_proxy"]
+        # The proxy container has a fixed name: removed after the test (a
+        # later testbench run recreates it, its cache is in its own out dir)
+        self.addCleanup(remove_registry_proxy)
+        # Created by the user, not by Docker (as root): its subdirectories,
+        # emptied by remove_registry_proxy, can then be removed
+        os.makedirs(os.path.join(self.out_dir, "registry-proxy"))
         self.run_testbench(cfg)
         cluster = cfg["clusters"][0]["name"]
 
         self.assert_cluster_healthy(cluster, nodes=1)
         self.wait_pod_running(cluster, "web", "nginx")
 
-        # The image was pulled through the cache
-        cache = docker.from_env().containers.get(cache_container_name("docker.io"))
-        self.assertEqual(cache.status, "running")
-        repositories = "/var/lib/registry/docker/registry/v2/repositories"
-        exit_code, _ = cache.exec_run(["test", "-d", f"{repositories}/library/nginx"])
-        self.assertEqual(exit_code, 0, "nginx not in the registry cache")
-
-        # An image pushed from the host runs in the cluster
-        image = f"localhost:{port}/e2e/pushed:dev"
-        for command in (
-            ["docker", "pull", "busybox:1.37"],
-            ["docker", "tag", "busybox:1.37", image],
-            ["docker", "push", image],
-            ["docker", "rmi", image],
-        ):
-            subprocess.run(command, check=True, capture_output=True)
-        client.CoreV1Api(self.api(cluster)).create_namespaced_pod(
-            "web",
-            {
-                "metadata": {"name": "pushed"},
-                "spec": {
-                    "containers": [
-                        {
-                            "name": "pushed",
-                            "image": image,
-                            "command": ["sleep", "infinity"],
-                        }
-                    ]
-                },
-            },
+        proxy = docker.from_env().containers.get(REGISTRY_PROXY_CONTAINER)
+        self.assertEqual(proxy.status, "running")
+        # The image was pulled through the proxy: it is in its cache (read
+        # from the container, the cache files are owned by its user)
+        exit_code, output = proxy.exec_run(
+            ["sh", "-c", "find /docker_mirror_cache -type f | head -n 1"]
         )
-        self.wait_pod_running(cluster, "web", "pushed")
+        self.assertEqual(exit_code, 0)
+        self.assertTrue(output.strip(), "empty registry proxy cache")
 
     def test_liqo(self):
         self.check_liqo(RUNTIME_CONFIGS[self.runtime])

@@ -3,7 +3,7 @@ Networks of the testbench.
 
 Every cluster has a network of its own, whatever its runtime: a docker
 bridge network (kind, k3d, minikube docker driver) or a libvirt network
-(minikube kvm2 driver). The shared infrastructure (e.g. the registries)
+(minikube kvm2 driver). The shared infrastructure (e.g. the registry proxy)
 has a docker network too. The subnets are /24s of a single pool
 (`network.cidr`): the first one to the infrastructure, then one per cluster
 in configuration order.

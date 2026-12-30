@@ -80,11 +80,6 @@ def get_container(container_name: str) -> docker.models.containers.Container | N
         return None
 
 
-def get_containers_by_label(label: str) -> list[docker.models.containers.Container]:
-    """Containers (even stopped) having the label `label`, whatever its value."""
-    return get_client().containers.list(all=True, filters={"label": label})
-
-
 # Bridge option of Docker >= 28: NAT towards the outside, but no rule
 # dropping the packets routed to the containers from other interfaces (the
 # testbench networks reach each other through the host routing)
